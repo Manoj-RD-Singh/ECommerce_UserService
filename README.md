@@ -24,8 +24,7 @@
 10. [Configuration](#10-configuration)
 11. [Getting Started](#11-getting-started)
 12. [Testing the APIs](#12-testing-the-apis)
-13. [Known Issues and Improvement Roadmap](#13-known-issues-and-improvement-roadmap)
-14. [Author](#14-author)
+13. [Author](#13-author)
 
 ---
 
@@ -315,7 +314,7 @@ Base URL: `http://localhost:${SERVER_PORT}`
 | `POST` | `/auth/validateToken` | Validate a JWT and session | `200` `"Token is valid"` | `400` or `500` |
 | `GET` | `/users/{id}` | Fetch a user by id | `200` + `UserDto` | `500` if not found |
 
-> **Note:** Only `UserAlreadyExistsDuringSignUpException` is mapped to `400`. Every other exception currently falls through to the generic handler and returns `500` with the exception message. See [Known Issues](#13-known-issues-and-improvement-roadmap).
+> **Note:** Only `UserAlreadyExistsDuringSignUpException` is mapped to `400`. Every other exception falls through to the generic handler and returns `500` with the exception message.
 
 ### 7.2 Request and response objects
 
@@ -573,13 +572,13 @@ flowchart TB
 
 ### 9.7 Non-functional considerations
 
-| Concern | Current state | Direction |
-|---------|---------------|-----------|
-| Scalability | Stateless service instances, with state in MySQL | Add a DB index on `session(token, user_id, session_state)` and a read cache |
-| Availability | Eureka registration enables multiple instances | Add health checks and a circuit breaker for Kafka |
-| Security | BCrypt hashing, JWT signing | See the [roadmap](#13-known-issues-and-improvement-roadmap) |
-| Observability | SQL and Spring Security trace logging | Add Actuator, metrics and structured logs |
-| Testability | Only a context-load test | Add unit tests (Mockito) and integration tests (Testcontainers) |
+| Concern | Current state |
+|---------|---------------|
+| Scalability | Stateless service instances, with all state held in MySQL |
+| Availability | Eureka registration allows multiple instances of the service |
+| Security | BCrypt password hashing, HS256-signed JWT, server-side session tracking |
+| Observability | SQL logging and Spring Security trace logging |
+| Testability | A context-load test (`UserAuthenticationServiceApplicationTests`) |
 
 ---
 
@@ -592,13 +591,13 @@ flowchart TB
 | `spring.application.name` | Service name registered in Eureka | `UserAuthenticationService` |
 | `server.port` | HTTP port, read from the **`SERVER_PORT`** environment variable | **required**, e.g. `8080` |
 | `spring.datasource.url` | MySQL JDBC URL | `jdbc:mysql://localhost:3306/ecommerce_user_service` |
-| `spring.datasource.username` / `password` | DB credentials | set in the properties file (move to env vars) |
+| `spring.datasource.username` / `password` | DB credentials | set in the properties file |
 | `spring.jpa.hibernate.ddl-auto` | Schema management | `update` |
 | `spring.jpa.show-sql`, `hibernate.format_sql` | SQL logging | `true` |
 | `logging.level.org.springframework.security` | Security debug logging | `trace` |
 | `eureka.client.service-url.defaultZone` | Eureka server URL | `http://localhost:8761/eureka/` |
 
-**Kafka:** no `spring.kafka.*` properties are set, so Spring Boot defaults to a broker at `localhost:9092` with String serialisers. Add `spring.kafka.bootstrap-servers` for any other environment.
+**Kafka:** no `spring.kafka.*` properties are set, so Spring Boot defaults to a broker at `localhost:9092` with String serialisers. Use `spring.kafka.bootstrap-servers` to point to a different broker.
 
 ---
 
@@ -623,9 +622,9 @@ FLUSH PRIVILEGES;
 
 Update `spring.datasource.username` and `spring.datasource.password` to match. Tables are created automatically by Hibernate.
 
-### 11.3 Run Kafka (optional but recommended)
+### 11.3 Run Kafka
 
-Without a broker, the sign-up Kafka send may block or log errors while the producer tries to connect. Run Kafka locally, for example with Docker:
+The sign-up flow publishes a message to Kafka, so a broker should be reachable. One way to run it locally is with Docker:
 
 ```bash
 docker run -d --name kafka -p 9092:9092 apache/kafka:latest
@@ -659,7 +658,7 @@ java -jar target/UserAuthenticationService-0.0.1-SNAPSHOT.jar
 
 ## 12. Testing the APIs
 
-A suggested manual test order:
+Manual test order:
 
 1. `POST /auth/signUp` creates the user (`200`).
 2. Repeat the same sign-up. Expect `400 User already present`.
@@ -670,58 +669,7 @@ A suggested manual test order:
 
 ---
 
-## 13. Known Issues and Improvement Roadmap
-
-These are observations from reading the current code. They are listed so the project can be hardened before real-world use. The first group is the most important.
-
-### 13.1 Security (high priority)
-
-| # | Observation | Suggested fix |
-|---|-------------|---------------|
-| 1 | The JWT signing secret and the DB credentials are written directly in source and properties files, so they end up in version control. | Load them from environment variables or a secrets manager, and rotate the ones already committed. |
-| 2 | `POST /auth/loginByPassword` puts the user's **password hash** in a response header. | Remove those headers. Return only what the client needs. |
-| 3 | The JWT is returned as the raw value of `Set-Cookie`, which is not a valid cookie format. | Return it in an `Authorization: Bearer` header, or build a proper `ResponseCookie` (`HttpOnly`, `Secure`, `SameSite`). |
-| 4 | All endpoints are `permitAll`, and CSRF and CORS are disabled. | Protect `/users/**` with authentication and apply role checks. |
-| 5 | The JWT uses a custom `expiry` claim instead of the standard `exp`, and the deprecated `signWith(SignatureAlgorithm, String)` call. | Use the standard `exp` claim and `signWith(SecretKey)` from JJWT 0.12. |
-| 6 | Login responses differ for "unknown email" and "wrong password". | Return one generic "invalid credentials" message to avoid user enumeration. |
-
-### 13.2 Correctness and design
-
-| # | Observation | Suggested fix |
-|---|-------------|---------------|
-| 7 | `signUp` publishes the Kafka message **before** saving the user, so a failed save can still trigger a welcome email. The `to` and `from` addresses are also hard-coded. | Save first, then publish, using the new user's email. Consider the transactional outbox pattern. |
-| 8 | Login and token errors return `500`. | Add handlers: unknown user or bad password to `401`, invalid or expired token to `401`, user not found to `404`. |
-| 9 | `UserDto` exposes `UserRole`, which links back to `User`. This can cause recursive JSON or lazy-loading problems once roles exist. The same entity is also placed in the JWT claims. | Expose role names (`Set<String>`) in both the DTO and the JWT. |
-| 10 | The `Session.token` column uses the default `VARCHAR(255)`. A JWT with several claims can be longer. | Use `@Column(length = 1000)` or `TEXT`, or store a hash of the token. |
-| 11 | `SessionState` is stored with `EnumType.ORDINAL`, so reordering the enum silently corrupts data. | Use `EnumType.STRING`. |
-| 12 | Two `SecurityFilterChain` beans with the same "permit all" rules exist (`SecurityConfig` and `SecuritySecurity`), and the OAuth2 login page is not wired up because form login is commented out. | Keep a single default chain and finish or remove the OAuth2 login setup. |
-| 13 | The OAuth2 server uses an in-memory client and generates a new RSA key at each startup. | Persist clients (JDBC) and load keys from a keystore. |
-| 14 | No input validation (`email` format, password strength, null checks). | Add `@Valid` with Jakarta Validation annotations on the request DTOs. |
-| 15 | Sign-up never assigns a role, and there is no logout or session clean-up. | Assign a default role such as `CUSTOMER`, and add a logout endpoint and a scheduled clean-up of inactive sessions. |
-
-### 13.3 Engineering hygiene
-
-- Add unit tests (`AuthService` with Mockito) and integration tests (Testcontainers for MySQL and Kafka).
-- Replace field injection (`@Autowired`) with constructor injection.
-- Rename the `Repositories` package to lowercase `repositories` to follow Java conventions.
-- Add Spring Boot Actuator, OpenAPI / Swagger documentation and a Dockerfile with `docker-compose` for MySQL, Kafka and Eureka.
-- Replace `System.out.println` in `AuthService` with the SLF4J logger.
-- Introduce database migrations (Flyway or Liquibase) instead of `ddl-auto=update`.
-
-### 13.4 Suggested roadmap
-
-```mermaid
-timeline
-    title Improvement Roadmap
-    Phase 1 - Harden : Move secrets to env vars : Remove password hash header : Proper HTTP status codes : Input validation
-    Phase 2 - Complete the feature set : Role assignment and RBAC : Logout and refresh tokens : Password reset : Email verification
-    Phase 3 - Production readiness : Unit and integration tests : Dockerise with compose : Flyway migrations : Actuator and metrics
-    Phase 4 - Standards based auth : Persistent OAuth2 clients : Keystore based signing keys : Social login
-```
-
----
-
-## 14. Author
+## 13. Author
 
 **Manoj Singh** · [GitHub: Manoj-RD-Singh](https://github.com/Manoj-RD-Singh)
 
